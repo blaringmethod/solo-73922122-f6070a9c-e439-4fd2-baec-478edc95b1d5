@@ -1,6 +1,6 @@
 import { computePeaks, type Peaks } from './peaks';
 import { Timeline } from './timeline';
-import { loadSourceFile, type LoadedSource } from './audio';
+import { loadSourceFileWithFingerprint, type LoadedSource } from './audio';
 import {
   EditError,
   buildExportPlan,
@@ -16,6 +16,8 @@ import {
 import { ExportController, type ExportState } from './exportController';
 import { renderPlanToWavAsync } from './render';
 import { clear, el } from './dom';
+import { DraftStore, MemoryStorage, type DraftRecord } from './draftStore';
+import { shortFingerprint } from './fingerprint';
 import {
   formatBytes,
   formatDurationMs,
@@ -26,10 +28,16 @@ import {
 } from './format';
 
 type FlashKind = '' | 'ok' | 'warn' | 'error';
+type SaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'unavailable';
 
 interface FlashMessage {
   kind: FlashKind;
   text: string;
+}
+
+export interface AppOptions {
+  /** 注入本机留稿存储（测试用）；默认使用 localStorage。 */
+  draftStore?: DraftStore;
 }
 
 function newId(): string {
@@ -60,10 +68,31 @@ export class App {
 
   private exportCtl = new ExportController();
 
+  /* ---------- 本机留稿 ---------- */
+  private readonly draftStore: DraftStore;
+  /** localStorage 不可用而退回内存存储时为 true：本页可剪，但刷新后留不住。 */
+  private readonly draftStorageEphemeral: boolean;
+  /** 当前原声完整字节指纹；载入后异步算完才有值。 */
+  private fingerprint: string | null = null;
+  /** 当前页面正在编辑的留稿；未与任何留稿绑定时为 null。 */
+  private activeDraftId: string | null = null;
+  /** 最近一次成功保存的版本号；与记录当前版本配合检测两页并发。 */
+  private activeDraftRevision: number | null = null;
+  private saveStatus: SaveStatus = 'idle';
+  private saveStatusText = '';
+  private lastSavedAt: number | null = null;
+  /** 指纹尚未算出时若已发生改动，算完后补存。 */
+  private savePendingAfterFingerprint = false;
+  private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private fingerprintGeneration = 0;
+  /** 自动化自测可把自动保存延迟调成 0。 */
+  static autosaveDelayMs = 500;
+
   private fileInput!: HTMLInputElement;
   private flashEl!: HTMLElement;
   private badgeEl!: HTMLElement;
   private sourceBody!: HTMLElement;
+  private draftBody!: HTMLElement;
   private timelinePanel!: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private timeline: Timeline | null = null;
@@ -83,12 +112,44 @@ export class App {
   private muteEndInput!: HTMLInputElement;
   private exportBody!: HTMLElement;
 
-  constructor(root: HTMLElement) {
+  constructor(root: HTMLElement, options: AppOptions = {}) {
     this.root = root;
+    if (options.draftStore) {
+      this.draftStore = options.draftStore;
+      this.draftStorageEphemeral = false;
+    } else {
+      const { store, ephemeral } = App.createDefaultDraftStore();
+      this.draftStore = store;
+      this.draftStorageEphemeral = ephemeral;
+    }
     this.buildShell();
     this.exportCtl.subscribe((state) => this.updateExportState(state));
+    window.addEventListener('pagehide', this.flushBeforeUnload);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
     this.renderAll();
   }
+
+  /** localStorage 不可用（隐私模式等）时退回内存存储：本页仍可剪，只是刷新后留不住。 */
+  private static createDefaultDraftStore(): { store: DraftStore; ephemeral: boolean } {
+    try {
+      return { store: new DraftStore(), ephemeral: false };
+    } catch {
+      return { store: new DraftStore({ storage: new MemoryStorage() }), ephemeral: true };
+    }
+  }
+
+  private flushBeforeUnload = (): void => {
+    // 关页前尽量同步落盘一次，避免防抖窗口里的最后改动丢失。
+    if (this.autosaveTimer !== null) {
+      clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = null;
+      this.persistNow();
+    }
+  };
+
+  private onVisibilityChange = (): void => {
+    if (document.visibilityState === 'hidden') this.flushBeforeUnload();
+  };
 
   /* ============================ 外壳 ============================ */
 
@@ -129,6 +190,18 @@ export class App {
         el('span', { class: 'tiny faint', text: '单声道 PCM16 WAV · 44.1 / 48 kHz · 最长 1 小时' }),
       ),
       (this.sourceBody = el('div', { class: 'source-body' })),
+    );
+
+    const draftPanel = el(
+      'section',
+      { class: 'panel', 'aria-labelledby': 'draft-heading' },
+      el(
+        'div',
+        { class: 'panel-head' },
+        el('h2', { id: 'draft-heading', text: '2 · 本机留稿' }),
+        el('span', { class: 'tiny faint', text: '只存选段 / 顺序 / 静音标记与原声指纹，不存音频' }),
+      ),
+      (this.draftBody = el('div', { class: 'draft-body stack' })),
     );
 
     const timelineBody = el('div', { class: 'stack' });
@@ -179,7 +252,7 @@ export class App {
       el(
         'div',
         { class: 'panel-head' },
-        el('h2', { id: 'timeline-heading', text: '2 · 原声与静音区间' }),
+        el('h2', { id: 'timeline-heading', text: '3 · 原声与静音区间' }),
         el(
           'div',
           { class: 'timeline-legend' },
@@ -206,7 +279,7 @@ export class App {
       el(
         'div',
         { class: 'panel-head' },
-        el('h2', { id: 'clips-heading', text: '3 · 成片选段' }),
+        el('h2', { id: 'clips-heading', text: '4 · 成片选段' }),
         el('div', { class: 'row' }, this.clipCountBadge, el('span', { class: 'tiny faint', text: '按列表顺序拼接' })),
       ),
       (this.clipsBody = el('div', { class: 'clip-list' })),
@@ -230,7 +303,7 @@ export class App {
       el(
         'div',
         { class: 'panel-head' },
-        el('h2', { id: 'mutes-heading', text: '4 · 人名静音区间' }),
+        el('h2', { id: 'mutes-heading', text: '5 · 人名静音区间' }),
         this.muteCountBadge,
       ),
       el('p', {
@@ -248,7 +321,7 @@ export class App {
       el(
         'div',
         { class: 'panel-head' },
-        el('h2', { id: 'export-heading', text: '5 · 生成与下载' }),
+        el('h2', { id: 'export-heading', text: '6 · 生成与下载' }),
         el('span', { class: 'tiny faint', text: '生成期间仍可改稿' }),
       ),
       (this.exportBody = el('div', { class: 'stack' })),
@@ -256,7 +329,7 @@ export class App {
 
     const grid = el('div', { class: 'grid-2' }, el('div', { class: 'stack' }, clipsPanel), el('div', { class: 'stack' }, mutesPanel));
 
-    this.root.append(header, this.flashEl, sourcePanel, this.timelinePanel, grid, exportPanel, this.fileInput);
+    this.root.append(header, this.flashEl, sourcePanel, draftPanel, this.timelinePanel, grid, exportPanel, this.fileInput);
 
     this.timeline = new Timeline({
       canvas: this.canvas,
@@ -287,6 +360,7 @@ export class App {
   private renderAll(): void {
     this.renderFlash();
     this.renderSource();
+    this.renderDrafts();
     this.renderTimelineState();
     this.renderClips();
     this.renderMutes();
@@ -369,6 +443,255 @@ export class App {
         ),
       ),
     );
+  }
+
+  /* ============================ 本机留稿 ============================ */
+
+  private renderDrafts(): void {
+    clear(this.draftBody);
+
+    // 顶部：自动保存状态行
+    const statusRow = el('div', { class: 'row', 'data-testid': 'save-status-row' });
+    const [badgeClass, badgeText] = this.saveBadge();
+    const statusParts: (HTMLElement | false)[] = [
+      el('span', { class: `badge ${badgeClass}`, 'data-testid': 'save-status', text: badgeText }),
+      this.saveStatusText ? el('span', { class: 'tiny muted', text: this.saveStatusText }) : false,
+      el('span', { class: 'spacer' }),
+      this.saveStatus === 'error'
+        ? el('button', {
+            class: 'small',
+            text: '重试保存',
+            'data-testid': 'save-retry',
+            onclick: () => {
+              this.autosaveTimer = null;
+              this.persistNow();
+            },
+          })
+        : false,
+    ];
+    statusRow.append(...statusParts.filter((part): part is HTMLElement => part !== false));
+    this.draftBody.append(statusRow);
+
+    if (this.draftStorageEphemeral) {
+      this.draftBody.append(
+        el('div', {
+          class: 'notice warn',
+          text: '当前浏览器禁用了本机持久存储，剪稿只能暂存在本页内存里，刷新或关页后无法续剪；剪辑与导出仍可正常使用。',
+        }),
+      );
+    }
+
+    if (!this.source) {
+      this.draftBody.append(
+        el('p', {
+          class: 'empty-hint',
+          text: '载入原声后，每次改动都会自动把剪稿信息留在本机；重选同一文件（改名也认）即可续剪。',
+        }),
+      );
+      return;
+    }
+
+    if (!this.fingerprint) {
+      this.draftBody.append(
+        el('p', { class: 'empty-hint', text: '正在按完整文件内容确认原声指纹，随后即可匹配本机留稿；期间可照常剪辑与试听。' }),
+      );
+      return;
+    }
+
+    const matches = this.safeListDrafts().filter((record) => record.sourceFingerprint === this.fingerprint);
+    const active = this.activeDraftId ? matches.find((record) => record.id === this.activeDraftId) ?? null : null;
+
+    const summary = el(
+      'p',
+      { class: 'tiny faint' },
+      `原声指纹 ${shortFingerprint(this.fingerprint)}（按完整文件内容识别，改名照认；内容不同则不匹配）。本机共 ${matches.length} 份匹配留稿。`,
+    );
+    this.draftBody.append(summary);
+
+    if (active) {
+      this.draftBody.append(
+        el(
+          'div',
+          { class: 'row' },
+          el('span', { class: 'badge ok', text: '当前编辑此稿' }),
+          el('span', {
+            class: 'tiny mono',
+            text: `稿号 …${active.id.slice(-8)} · 已存第 ${active.revision} 版${this.lastSavedAt ? ` · ${formatClock(this.lastSavedAt)}` : ''}`,
+          }),
+        ),
+      );
+    }
+
+    if (matches.length === 0) {
+      this.draftBody.append(
+        el('div', {
+          class: 'notice warn',
+          'data-testid': 'no-draft-match',
+          text: '没有找到与这份录音内容匹配的留稿。你仍可照常剪辑当前录音，改动会作为新稿自动保存在本机。',
+        }),
+      );
+      return;
+    }
+
+    const list = el('div', { class: 'draft-list' });
+    for (const record of matches) {
+      const isActive = record.id === this.activeDraftId;
+      list.append(
+        el(
+          'div',
+          { class: `draft-card${isActive ? ' active' : ''}`, dataset: { draftId: record.id } },
+          el(
+            'div',
+            { class: 'row' },
+            el('strong', { text: record.sourceName || '未命名录音' }),
+            record.forkedFrom ? el('span', { class: 'badge stale', text: '另存的分叉稿' }) : null,
+            isActive ? el('span', { class: 'badge ok', text: '当前稿' }) : null,
+            el('span', { class: 'spacer' }),
+            el('span', { class: 'tiny faint mono', text: `第 ${record.revision} 版 · ${formatClock(record.updatedAt)}` }),
+          ),
+          el(
+            'div',
+            { class: 'row tiny muted' },
+            el('span', { text: `${record.doc.clips.length} 个选段` }),
+            el('span', { text: `${record.doc.mutes.length} 处静音` }),
+            el('span', { text: formatDurationMs(record.sourceDurationMs) }),
+            el('span', { class: 'spacer' }),
+            el('button', {
+              class: 'small primary',
+              text: '打开此稿',
+              'data-testid': 'open-draft',
+              disabled: isActive,
+              onclick: () => this.openDraft(record.id),
+            }),
+          ),
+        ),
+      );
+    }
+    this.draftBody.append(list);
+  }
+
+  private saveBadge(): [string, string] {
+    switch (this.saveStatus) {
+      case 'saving':
+        return ['working', '自动保存中…'];
+      case 'saved':
+        return ['ok', '已存到本机'];
+      case 'error':
+        return ['error', '保存失败'];
+      case 'unavailable':
+        return ['error', '本机存储不可用'];
+      default:
+        return ['', '尚未保存'];
+    }
+  }
+
+  private safeListDrafts(): DraftRecord[] {
+    try {
+      return this.draftStore.list();
+    } catch (error) {
+      this.saveStatus = 'error';
+      this.saveStatusText = error instanceof Error ? error.message : String(error);
+      return [];
+    }
+  }
+
+  /** 剪稿发生改动：撤下下载入口（由 commitDoc 处理）并安排一次自动保存。 */
+  private scheduleAutosave(): void {
+    if (!this.source) return;
+    if (!this.fingerprint) {
+      // 指纹还在后台算；算完后由 handleFile 的收尾逻辑补存。
+      this.savePendingAfterFingerprint = true;
+      return;
+    }
+    if (this.autosaveTimer !== null) clearTimeout(this.autosaveTimer);
+    this.saveStatus = 'saving';
+    this.saveStatusText = '改动将自动写入本机留稿…';
+    this.renderDrafts();
+    const delay = App.autosaveDelayMs;
+    this.autosaveTimer = setTimeout(() => {
+      this.autosaveTimer = null;
+      this.persistNow();
+    }, delay);
+  }
+
+  /** 立即把当前剪稿写入本机。成功才显示「已存」；失败保留上一版并给重试。 */
+  private persistNow(): void {
+    if (!this.source || !this.fingerprint) return;
+    this.saveStatus = 'saving';
+    this.renderDrafts();
+    try {
+      const outcome = this.draftStore.save({
+        id: this.activeDraftId,
+        expectedRevision: this.activeDraftRevision,
+        sourceFingerprint: this.fingerprint,
+        sourceName: this.source.fileName,
+        sampleRate: this.source.sampleRate,
+        sourceDurationMs: this.source.durationMs,
+        sourceLengthSamples: this.source.samples.length,
+        doc: this.doc,
+      });
+      if (outcome.outcome === 'forked') {
+        this.activeDraftId = outcome.record.id;
+        this.activeDraftRevision = outcome.record.revision;
+        this.lastSavedAt = outcome.record.updatedAt;
+        this.saveStatus = 'saved';
+        this.saveStatusText = `另一页已先存同一稿，当前改动已另列为一份新稿（稿号 …${outcome.record.id.slice(-8)}），之后两份各自保存、都能续剪。`;
+        this.setFlash('warn', this.saveStatusText);
+      } else {
+        this.activeDraftId = outcome.record.id;
+        this.activeDraftRevision = outcome.record.revision;
+        this.lastSavedAt = outcome.record.updatedAt;
+        this.saveStatus = 'saved';
+        this.saveStatusText = `已存第 ${outcome.record.revision} 版（${formatClock(outcome.record.updatedAt)}）。本机只保留剪稿信息，不含音频。`;
+      }
+      this.renderDrafts();
+    } catch (error) {
+      // 写失败：绝不动 activeDraftId / revision，上一版成功保存的稿仍可打开。
+      this.saveStatus = 'error';
+      this.saveStatusText = `${error instanceof Error ? error.message : String(error)}。上次已保存的版本仍可打开，请点「重试保存」。`;
+      this.setFlash('error', this.saveStatusText);
+      this.renderDrafts();
+    }
+  }
+
+  /** 从本机留稿列表打开一份：原声与剪稿一起切换，并撤下前一份稿的下载入口。 */
+  private openDraft(id: string): void {
+    const record = this.draftStore.get(id);
+    if (!record) {
+      this.setFlash('error', '这份留稿已不在本机存储中，无法打开。');
+      this.renderDrafts();
+      return;
+    }
+    if (!this.source || !this.fingerprint) {
+      this.setFlash('error', '请先载入原声再打开留稿。');
+      return;
+    }
+    if (record.sourceFingerprint !== this.fingerprint) {
+      // 双保险：列表只列匹配项，任何不一致都拒绝套用。
+      this.setFlash('error', '留稿与当前原声内容不一致，不能套稿。');
+      return;
+    }
+    // 打开存稿 = 切换剪稿，按既有规则撤下前一份稿的下载、作废生成任务。
+    // 同时取消尚未落盘的自动保存，避免旧剪稿的待写内容覆盖刚打开的稿。
+    if (this.autosaveTimer !== null) {
+      clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = null;
+    }
+    this.exportCtl.notifyDocChanged();
+    this.lastPublishedRevision = null;
+    this.doc = structuredClone(record.doc);
+    this.selection = null;
+    this.preview = null;
+    this.activeDraftId = record.id;
+    this.activeDraftRevision = record.revision;
+    this.lastSavedAt = record.updatedAt;
+    this.saveStatus = 'saved';
+    this.saveStatusText = `已打开本机留稿第 ${record.revision} 版；原声与剪稿已一起切换，旧下载入口已撤下。`;
+    this.selectionStartInput.value = '';
+    this.selectionEndInput.value = '';
+    this.renderAll();
+    this.syncTimeline();
+    this.setFlash('ok', this.saveStatusText);
   }
 
   private renderTimelineState(): void {
@@ -851,9 +1174,26 @@ export class App {
     this.setFlash('', '正在读取录音…');
     this.peakGeneration += 1;
     const gen = this.peakGeneration;
+    const fingerprintGen = this.fingerprintGeneration + 1;
+    this.fingerprintGeneration = fingerprintGen;
+    // 更换录音：撤销尚未落盘的自动保存，并断开与上一份稿的绑定。
+    if (this.autosaveTimer !== null) {
+      clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = null;
+    }
+    this.fingerprint = null;
+    this.activeDraftId = null;
+    this.activeDraftRevision = null;
+    this.lastSavedAt = null;
+    this.savePendingAfterFingerprint = false;
+    this.saveStatus = 'idle';
+    this.saveStatusText = '';
     try {
-      const loaded = await loadSourceFile(file);
-      if (gen !== this.peakGeneration) return;
+      const { source: loaded, fingerprintPromise } = await loadSourceFileWithFingerprint(file);
+      if (gen !== this.peakGeneration) {
+        URL.revokeObjectURL(loaded.audioUrl);
+        return;
+      }
       if (this.source) URL.revokeObjectURL(this.source.audioUrl);
       this.source = loaded;
       this.peaks = null;
@@ -875,6 +1215,33 @@ export class App {
       this.peaks = peaks;
       this.syncTimeline();
       this.setFlash('ok', `已载入「${loaded.fileName}」：${formatDurationMs(loaded.durationMs)}，${formatNumber(loaded.sampleRate)} Hz，单声道 PCM16。`);
+
+      // 指纹在后台按完整文件字节计算；期间用户可以照常剪辑、试听。
+      let fingerprint: string;
+      try {
+        fingerprint = await fingerprintPromise;
+      } catch (error) {
+        if (fingerprintGen !== this.fingerprintGeneration) return;
+        this.setFlash('error', `原声指纹计算失败，本机留稿不可用：${error instanceof Error ? error.message : String(error)}`);
+        this.saveStatus = 'unavailable';
+        this.saveStatusText = '指纹计算失败，本次无法自动保存；请重新载入文件。';
+        this.renderDrafts();
+        return;
+      }
+      if (fingerprintGen !== this.fingerprintGeneration) return;
+      this.fingerprint = fingerprint;
+      const matches = this.safeListDrafts().filter((record) => record.sourceFingerprint === fingerprint);
+      this.renderDrafts();
+      if (matches.length > 0) {
+        this.setFlash('warn', `找到 ${matches.length} 份与这份录音内容匹配的本机留稿，可在「本机留稿」里挑一份打开续剪；未打开前你仍在当前剪稿上工作。`);
+      } else {
+        this.setFlash('warn', '没有找到匹配的本机留稿；你可以照常剪辑，改动会自动作为新稿保存在本机。');
+      }
+      // 指纹算出之前若已有改动，补存一次。
+      if (this.savePendingAfterFingerprint) {
+        this.savePendingAfterFingerprint = false;
+        this.scheduleAutosave();
+      }
     } catch (error) {
       if (gen !== this.peakGeneration) return;
       this.setFlash('error', error instanceof Error ? error.message : String(error));
@@ -890,6 +1257,7 @@ export class App {
     this.renderMutes();
     this.renderExportBody();
     this.syncTimeline();
+    this.scheduleAutosave();
   }
 
   private addClipFromSelection(): void {
@@ -1045,8 +1413,34 @@ export class App {
   }
 
   /** 供调试与自动化检查读取当前剪稿（只读快照）。 */
-  getSnapshot(): { doc: EditDoc; source: LoadedSource | null; exportState: ExportState } {
-    return { doc: structuredClone(this.doc), source: this.source, exportState: this.exportCtl.getState() };
+  getSnapshot(): {
+    doc: EditDoc;
+    source: LoadedSource | null;
+    exportState: ExportState;
+    fingerprint: string | null;
+    activeDraftId: string | null;
+    activeDraftRevision: number | null;
+    saveStatus: SaveStatus;
+  } {
+    return {
+      doc: structuredClone(this.doc),
+      source: this.source,
+      exportState: this.exportCtl.getState(),
+      fingerprint: this.fingerprint,
+      activeDraftId: this.activeDraftId,
+      activeDraftRevision: this.activeDraftRevision,
+      saveStatus: this.saveStatus,
+    };
+  }
+
+  /** 自动化测试用：立即执行一次自动保存并等待完成。 */
+  async flushAutosave(): Promise<void> {
+    if (this.autosaveTimer !== null) {
+      clearTimeout(this.autosaveTimer);
+      this.autosaveTimer = null;
+    }
+    this.persistNow();
+    await Promise.resolve();
   }
 }
 
@@ -1070,4 +1464,11 @@ function sampleRangeLabel(clip: Clip, sampleRate: number, length: number): strin
 
 function computePeaksSyncEmpty(): Peaks {
   return { buckets: 1, min: new Float32Array(1), max: new Float32Array(1) };
+}
+
+/** 留稿列表里的本地时间（YYYY-MM-DD HH:mm:ss）。 */
+function formatClock(timestamp: number): string {
+  const d = new Date(timestamp);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
