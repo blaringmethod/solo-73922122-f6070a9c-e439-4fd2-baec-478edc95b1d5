@@ -1,0 +1,10 @@
+services:
+  editor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: oral-history-audio-editor:1.0.0
+    container_name: oral-history-editor
+    ports:
+      - "${EDITOR_PORT:-8080}:80"
+    restart: unless-stopped
